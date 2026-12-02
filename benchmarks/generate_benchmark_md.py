@@ -202,14 +202,23 @@ def _argv_with_h(argv: list[str], h: int) -> list[str]:
     return out
 
 
-def _complete_cases(raw: list[dict]) -> list[dict]:
-    return [
-        c
-        for c in raw
-        if c.get("flash_mean_ms") is not None
-        and c.get("chunk_mean_ms") is not None
-        and c.get("gdn_mean_ms") is not None
-    ]
+def _require_complete_cases(raw: list[dict], run: str) -> list[dict]:
+    if not raw:
+        raise ValueError(f"{run}: no benchmark case headers found")
+
+    metrics = {
+        "flash_mean_ms": "flash_kda (fp32 state)",
+        "chunk_mean_ms": "chunk_kda",
+        "gdn_mean_ms": "chunk_gated_delta_rule",
+    }
+    for index, case in enumerate(raw, start=1):
+        missing = [label for key, label in metrics.items() if case.get(key) is None]
+        if missing:
+            detail = f"{case['kind']}, T={case['T']}, H={case['H']}, D={case['D']}"
+            raise ValueError(
+                f"{run}: case {index} ({detail}) missing {', '.join(missing)}"
+            )
+    return raw
 
 
 def _render_table_block(cases: list[dict]) -> list[str]:
@@ -319,17 +328,13 @@ def main() -> None:
 
     stdout_a = run_bench(argv_default)
     stdout_b = run_bench(argv_h64)
-    cases_a = _complete_cases(parse_stdout(stdout_a))
-    cases_b = _complete_cases(parse_stdout(stdout_b))
+    try:
+        cases_a = _require_complete_cases(parse_stdout(stdout_a), "first run")
+        cases_b = _require_complete_cases(parse_stdout(stdout_b), "H=64 run")
+    except ValueError as exc:
+        p.exit(1, f"Error: incomplete benchmark report: {exc}\n")
 
     sections: list[list[dict]] = [cases_a, cases_b]
-
-    if not cases_a or not cases_b:
-        sys.stderr.write(
-            "Warning: missing complete benchmark rows for one or both runs "
-            "(need fp32 state, fla_chunk_kda, and fla_chunk_gated_delta_rule "
-            "for each).\n"
-        )
 
     generated = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
     md = render_markdown(sections, generated, _fmt_generator_cmd(bench_extra), args.device_label)
