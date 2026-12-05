@@ -9,6 +9,7 @@ void launch_fwd(
     cutlass::bfloat16_t const* k_ptr,
     cutlass::bfloat16_t const* v_ptr,
     cutlass::bfloat16_t const* g_bf16_ptr,
+    float const* g_log_ptr,
     cutlass::bfloat16_t const* beta_ptr,
     void const* initial_state_ptr,
     float scale,
@@ -23,6 +24,7 @@ void launch_fwd(
     float const* A_log_ptr,
     float const* dt_bias_ptr,
     float gate_scale,
+    GateMode gate_mode,
     cudaStream_t stream
 ) {
     using BF16 = cutlass::bfloat16_t;
@@ -175,7 +177,7 @@ void launch_fwd(
             tma_store_ws_kd, tma_store_ws_qd, tma_store_ws_kr,
             tma_store_ws_gt, tma_store_ws_inv, tma_store_ws_mqk,
             scale, T_total, H, N, cu_seqlens_ptr, total_tiles,
-            A_log_ptr, gate_scale, ws_tile_prefix
+            A_log_ptr, dt_bias_ptr, g_bf16_ptr, g_log_ptr, gate_scale, gate_mode, ws_tile_prefix
         );
     }
 #endif
@@ -220,10 +222,10 @@ void launch_fwd(
 #define INSTANTIATE_LAUNCH_FWD(D, HI, HO, FP32, VL) \
     template void launch_fwd<D, HI, HO, FP32, VL>( \
         cutlass::bfloat16_t const*, cutlass::bfloat16_t const*, \
-        cutlass::bfloat16_t const*, cutlass::bfloat16_t const*, \
+        cutlass::bfloat16_t const*, cutlass::bfloat16_t const*, float const*, \
         cutlass::bfloat16_t const*, void const*, float, void*, \
         cutlass::bfloat16_t*, void*, int, int, int, int, \
-        int64_t const*, float const*, float const*, float, cudaStream_t);
+        int64_t const*, float const*, float const*, float, GateMode, cudaStream_t);
 
 #define INSTANTIATE_STATE_VARIANTS(VL) \
     INSTANTIATE_LAUNCH_FWD(128, true,  true,  false, VL) \
