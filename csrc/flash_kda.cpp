@@ -34,13 +34,17 @@ void fwd(
     float scale,
     torch::Tensor out,
     torch::Tensor workspace,
-    torch::Tensor A_log,
-    torch::Tensor dt_bias,
-    double lower_bound,
+    std::optional<torch::Tensor> A_log,
+    std::optional<torch::Tensor> dt_bias,
+    std::optional<double> lower_bound,
     std::optional<torch::Tensor> initial_state = std::nullopt,
     std::optional<torch::Tensor> final_state = std::nullopt,
-    std::optional<torch::Tensor> cu_seqlens = std::nullopt
+    std::optional<torch::Tensor> cu_seqlens = std::nullopt,
+    int gate_mode = 0
 ) {
+    TORCH_CHECK(gate_mode >= static_cast<int>(GateMode::Bounded) &&
+                gate_mode <= static_cast<int>(GateMode::PrecomputedLog),
+                "gate_mode must be 0 (bounded), 1 (softplus), or 2 (precomputed log)");
     TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda() && g.is_cuda() && beta.is_cuda() && out.is_cuda() && workspace.is_cuda(),
                 "all tensors must be on CUDA");
     TORCH_CHECK(q.is_contiguous() && k.is_contiguous() && v.is_contiguous() && g.is_contiguous() && beta.is_contiguous() && out.is_contiguous() && workspace.is_contiguous(),
@@ -49,7 +53,16 @@ void fwd(
     TORCH_CHECK(q.dtype() == torch::kBFloat16, "q must be bfloat16");
     TORCH_CHECK(k.dtype() == torch::kBFloat16, "k must be bfloat16");
     TORCH_CHECK(v.dtype() == torch::kBFloat16, "v must be bfloat16");
-    TORCH_CHECK(g.dtype() == torch::kBFloat16, "g must be bfloat16");
+    if (gate_mode == static_cast<int>(GateMode::PrecomputedLog)) {
+        TORCH_CHECK(g.dtype() == torch::kFloat32, "precomputed log-gate g must be float32");
+    } else {
+        TORCH_CHECK(g.dtype() == torch::kBFloat16, "raw gate g must be bfloat16");
+        TORCH_CHECK(A_log.has_value() && dt_bias.has_value(),
+                    "A_log and dt_bias are required for bounded and softplus gates");
+    }
+    if (gate_mode == static_cast<int>(GateMode::Bounded)) {
+        TORCH_CHECK(lower_bound.has_value(), "lower_bound is required for bounded gates");
+    }
     TORCH_CHECK(beta.dtype() == torch::kBFloat16, "beta must be bfloat16");
     TORCH_CHECK(out.dtype() == torch::kBFloat16, "out must be bfloat16");
 
@@ -78,10 +91,14 @@ void fwd(
                      "initial_state and final_state must have the same dtype");
     }
 
-    TORCH_CHECK(A_log.is_cuda() && A_log.is_contiguous(), "A_log must be contiguous CUDA tensor");
-    TORCH_CHECK(A_log.dtype() == torch::kFloat32, "A_log must be float32");
-    TORCH_CHECK(dt_bias.is_cuda() && dt_bias.is_contiguous(), "dt_bias must be contiguous CUDA tensor");
-    TORCH_CHECK(dt_bias.dtype() == torch::kFloat32, "dt_bias must be float32");
+    if (A_log.has_value()) {
+        TORCH_CHECK(A_log->is_cuda() && A_log->is_contiguous(), "A_log must be contiguous CUDA tensor");
+        TORCH_CHECK(A_log->dtype() == torch::kFloat32, "A_log must be float32");
+    }
+    if (dt_bias.has_value()) {
+        TORCH_CHECK(dt_bias->is_cuda() && dt_bias->is_contiguous(), "dt_bias must be contiguous CUDA tensor");
+        TORCH_CHECK(dt_bias->dtype() == torch::kFloat32, "dt_bias must be float32");
+    }
 
     // Accept 4D input [B, T, H, D]
     TORCH_CHECK(q.dim() == 4, "q must be [B, T, H, D]");
@@ -104,8 +121,11 @@ void fwd(
     TORCH_CHECK(beta.size(0) == B && beta.size(1) == T_seq && beta.size(2) == H,
                 "beta must be [B, T, H] matching q");
 
-    TORCH_CHECK(A_log.dim() == 1 && A_log.size(0) == H, "A_log must be [H]");
-    TORCH_CHECK(dt_bias.dim() == 2 && dt_bias.size(0) == H && dt_bias.size(1) == D, "dt_bias must be [H, D]");
+    if (gate_mode != static_cast<int>(GateMode::PrecomputedLog)) {
+        TORCH_CHECK(A_log->dim() == 1 && A_log->size(0) == H, "A_log must be [H]");
+        TORCH_CHECK(dt_bias->dim() == 2 && dt_bias->size(0) == H && dt_bias->size(1) == D,
+                    "dt_bias must be [H, D]");
+    }
 
     TORCH_CHECK(D == 128, "currently only supports D == 128");
 
@@ -120,12 +140,16 @@ void fwd(
     auto q_ptr = reinterpret_cast<cutlass::bfloat16_t const*>(q_3d.data_ptr<at::BFloat16>());
     auto k_ptr = reinterpret_cast<cutlass::bfloat16_t const*>(k_3d.data_ptr<at::BFloat16>());
     auto v_ptr = reinterpret_cast<cutlass::bfloat16_t const*>(v_3d.data_ptr<at::BFloat16>());
-    auto g_ptr = reinterpret_cast<cutlass::bfloat16_t const*>(g_3d.data_ptr<at::BFloat16>());
+    auto g_ptr = reinterpret_cast<cutlass::bfloat16_t const*>(g_3d.data_ptr());
+    auto g_log_ptr = gate_mode == static_cast<int>(GateMode::PrecomputedLog)
+        ? g_3d.data_ptr<float>() : nullptr;
     float scale_f = scale;
     auto out_ptr = reinterpret_cast<cutlass::bfloat16_t*>(out_3d.data_ptr<at::BFloat16>());
-    auto A_log_ptr = A_log.data_ptr<float>();
-    auto dt_bias_ptr = dt_bias.data_ptr<float>();
-    float gate_scale = float(lower_bound * 1.4426950408889634);
+    auto A_log_ptr = A_log.has_value() ? A_log->data_ptr<float>() : nullptr;
+    auto dt_bias_ptr = dt_bias.has_value()
+        ? dt_bias->data_ptr<float>() : reinterpret_cast<float const*>(g_3d.data_ptr());
+    float gate_scale = lower_bound.has_value()
+        ? float(lower_bound.value() * 1.4426950408889634) : 0.0f;
 
     // Transpose beta: [T_total, H] -> [H, T_total] (1D TMA, no T alignment constraint)
     auto beta_t = beta_2d.t().contiguous();
@@ -183,11 +207,11 @@ void fwd(
     // Dispatch based on state configuration and varlen
     #define LAUNCH(HI, HO, FP32, VL) \
         launch_fwd<128, HI, HO, FP32, VL>( \
-            q_ptr, k_ptr, v_ptr, g_ptr, beta_t_ptr, \
+            q_ptr, k_ptr, v_ptr, g_ptr, g_log_ptr, beta_t_ptr, \
             initial_state_raw, scale_f, final_state_raw, out_ptr, \
             workspace_ptr, total_tiles, \
             int(T_total), int(H), int(N_val), cu_seqlens_dev, \
-            A_log_ptr, dt_bias_ptr, gate_scale, stream)
+            A_log_ptr, dt_bias_ptr, gate_scale, static_cast<GateMode>(gate_mode), stream)
 
     #define DISPATCH_STATE(VL) \
         if (!has_state_in && !has_state_out) { \
@@ -223,7 +247,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("workspace"),
         py::arg("A_log"), py::arg("dt_bias"), py::arg("lower_bound"),
         py::arg("initial_state") = py::none(), py::arg("final_state") = py::none(),
-        py::arg("cu_seqlens") = py::none());
+        py::arg("cu_seqlens") = py::none(), py::arg("gate_mode") = 0);
     m.def("get_workspace_size",
         static_cast<int64_t(*)(int64_t, int64_t, int64_t)>(&get_workspace_size),
         "Get workspace size in bytes",

@@ -74,6 +74,7 @@ bash tests/test.sh
 ```
 
 - `tests/test_fwd.py` — correctness tests (exact match against the torch reference; compared with `flash-linear-attention`)
+- `tests/test_softplus.py` — raw softplus/precomputed log-gate tests, including direct-pairwise strong-decay tiles
 
 
 ## Kernel API
@@ -81,8 +82,8 @@ bash tests/test.sh
 ### `flash_kda.fwd`
 
 ```python
-flash_kda.fwd(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound,
-              initial_state=None, final_state=None, cu_seqlens=None)
+flash_kda.fwd(q, k, v, g, beta, scale, out, A_log=None, dt_bias=None, lower_bound=None,
+              initial_state=None, final_state=None, cu_seqlens=None, gate_mode="bounded")
 ```
 
 **Parameters:**
@@ -92,13 +93,14 @@ flash_kda.fwd(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound,
 | `q` | bf16 | `[B, T, H, K]` | Query |
 | `k` | bf16 | `[B, T, H, K]` | Key |
 | `v` | bf16 | `[B, T, H, V]` | Value |
-| `g` | bf16 | `[B, T, H, K]` | Gate before activation |
+| `g` | bf16/fp32 | `[B, T, H, K]` | Raw bf16 gate, or fp32 precomputed finite non-positive natural-log decay; the caller must ensure finiteness and non-positivity |
 | `beta` | bf16 | `[B, T, H]` | Beta logits (pre-activation; sigmoid applied internally) |
 | `scale` | float | scalar | scaling factor |
 | `out` | bf16 | `[B, T, H, V]` | Output tensor |
-| `A_log` | fp32 | `[H]` | Log-gate parameter |
-| `dt_bias` | fp32 | `[H, K]` | Gate bias |
-| `lower_bound` | float | scalar | Gate lower bound (range from -5.0 to 0) |
+| `A_log` | fp32/None | `[H]` | Log-gate parameter; required for raw gate modes |
+| `dt_bias` | fp32/None | `[H, K]` | Gate bias; required for raw gate modes |
+| `lower_bound` | float/None | scalar | Gate lower bound (range from -5.0 to 0); required for bounded mode |
+| `gate_mode` | str | scalar | `bounded`: `lower_bound*sigmoid(exp(A_log)*(g+dt_bias))`; `softplus`: `-exp(A_log)*softplus(g+dt_bias)`; `precomputed`: natural-log decay |
 | `initial_state` | bf16/fp32/None | `[B, H, V, K]` or `[N, H, V, K]` | (optional) Initial recurrent state |
 | `final_state` | bf16/fp32/None | `[B, H, V, K]` or `[N, H, V, K]` | (optional, output) Final recurrent state |
 | `cu_seqlens` | int64 | `[N+1]` | (optional) Cumulative sequence lengths for variable-length batching |

@@ -52,6 +52,10 @@ __device__ __forceinline__ float sigmoid_approx_f32(float x) {
     return 1.0f / (1.0f + ex2_approx_ftz_f32(-x * 1.4426950408889634f));
 }
 
+__device__ __forceinline__ float softplus_f32(float x) {
+    return x > 0.0f ? x + log1pf(expf(-x)) : log1pf(expf(x));
+}
+
 __device__ __forceinline__ float bf16_to_f32(cutlass::bfloat16_t x) {
     float result;
     asm("cvt.f32.bf16 %0, %1;\n" : "=f"(result) : "h"(x.storage));
@@ -224,57 +228,58 @@ CUTLASS_DEVICE void inv_fwd_subst_fused_1warp(
         Layout<Shape<_1,_1>>{},
         Tile<_16,_16,_16>{}
     );
-    if (tid >= int(size(mma))) return;
-
     // ---- 8x8 forward substitution (fp32, one row per lane) ----
     // Each 8-lane group handles one diagonal block of seed = L; lane i owns
     // row i and keeps it in registers. Groups 0/2 do block A (rows 0-7),
     // groups 1/3 do block B (rows 8-15); the redundant copies keep every
     // shuffle converged. At step s the finalized pivot row s is broadcast
     // from its owner lane.
-    const int i = tid & 7;
-    const int row0 = tid & 8;
-    float inv[8];
-    #pragma unroll
-    for (int p = 0; p < 8; ++p) {
-        inv[p] = (p < i) ? L_fp32(row0 + i, row0 + p)
-                         : (p == i ? 1.0f : 0.0f);
-    }
-    #pragma unroll
-    for (int s = 0; s < 7; ++s) {
-        const float row_scale = -inv[s];
+    if (tid < int(size(mma))) {
+        const int i = tid & 7;
+        const int row0 = tid & 8;
+        float inv[8];
         #pragma unroll
-        for (int p = 0; p < s; ++p) {
-            const float pivot = __shfl_sync(0xFFFFFFFFu, inv[p], (tid & ~7) | s);
-            if (i > s) inv[p] = fmaf(row_scale, pivot, inv[p]);
+        for (int p = 0; p < 8; ++p) {
+            inv[p] = (p < i) ? L_fp32(row0 + i, row0 + p)
+                             : (p == i ? 1.0f : 0.0f);
         }
-        if (i > s) inv[s] = row_scale;
-    }
+        #pragma unroll
+        for (int s = 0; s < 7; ++s) {
+            const float row_scale = -inv[s];
+            #pragma unroll
+            for (int p = 0; p < s; ++p) {
+                const float pivot = __shfl_sync(0xFFFFFFFFu, inv[p], (tid & ~7) | s);
+                if (i > s) inv[p] = fmaf(row_scale, pivot, inv[p]);
+            }
+            if (i > s) inv[s] = row_scale;
+        }
 
-    // ---- stage P (into INV_bf16) and M (into M_bf16) ----
-    // L_fp32 is read-only here, so no sync is needed before staging.
-    const int group = tid >> 3;
-    if (group == 0) {
-        // P rows 0-7: A^-1 in the left half (zero above the diagonal), 0 right
-        #pragma unroll
-        for (int j = 0; j < 16; ++j)
-            INV_bf16(i, j) = (j < 8) ? BF16(inv[j]) : BF16::bitcast(0);
-    } else if (group == 1) {
-        // P rows 8-15: 0 left, B^-1 in the right half
-        #pragma unroll
-        for (int j = 0; j < 16; ++j)
-            INV_bf16(8 + i, j) = (j < 8) ? BF16::bitcast(0) : BF16(inv[j - 8]);
-    } else if (group == 2) {
-        // M upper half = 0
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) M_bf16(i, j) = BF16::bitcast(0);
-    } else {
-        // M lower half: C = seed in the left half (fp32 -> bf16), 0 right
-        #pragma unroll
-        for (int j = 0; j < 16; ++j)
-            M_bf16(8 + i, j) = (j < 8) ? BF16(L_fp32(8 + i, j)) : BF16::bitcast(0);
+        // ---- stage P (into INV_bf16) and M (into M_bf16) ----
+        // L_fp32 is read-only here, so no sync is needed before staging.
+        const int group = tid >> 3;
+        if (group == 0) {
+            // P rows 0-7: A^-1 in the left half (zero above the diagonal), 0 right
+            #pragma unroll
+            for (int j = 0; j < 16; ++j)
+                INV_bf16(i, j) = (j < 8) ? BF16(inv[j]) : BF16::bitcast(0);
+        } else if (group == 1) {
+            // P rows 8-15: 0 left, B^-1 in the right half
+            #pragma unroll
+            for (int j = 0; j < 16; ++j)
+                INV_bf16(8 + i, j) = (j < 8) ? BF16::bitcast(0) : BF16(inv[j - 8]);
+        } else if (group == 2) {
+            // M upper half = 0
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) M_bf16(i, j) = BF16::bitcast(0);
+        } else {
+            // M lower half: C = seed in the left half (fp32 -> bf16), 0 right
+            #pragma unroll
+            for (int j = 0; j < 16; ++j)
+                M_bf16(8 + i, j) = (j < 8) ? BF16(L_fp32(8 + i, j)) : BF16::bitcast(0);
+        }
     }
-    __syncwarp();
+    __syncthreads();
+    if (tid >= int(size(mma))) return;
 
     auto thr_mma = mma.get_slice(tid);
 
