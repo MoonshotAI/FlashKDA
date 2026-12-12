@@ -85,9 +85,9 @@ struct SharedStorageK1 {
     alignas(16) cutlass::arch::ClusterTransactionBarrier tma_load_barrier;
 };
 
-// Build prefix-sum of per-sequence tile counts, so Kernel 1 can map
-// global_tile_idx -> seq_idx with an O(log N) binary search instead of an
-// O(N) linear scan per CTA in varlen mode.
+// Build prefix-sum of per-sequence tile counts, so Kernel 1 maps
+// global_tile_idx -> seq_idx via O(log N) binary search and Kernel 2 looks up
+// each sequence's tile_base in O(1) instead of scanning cu_seqlens per CTA.
 __global__ void _flash_kda_build_tile_prefix(
     int64_t const* __restrict__ cu_seqlens,
     int N,
