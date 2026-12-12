@@ -143,6 +143,13 @@ void launch_fwd(
     };
     auto [tma_load_initial_state, tma_store_final_state] = make_state_tma();
 
+#if BLOCK_LEVEL_K1 >= 0 || BLOCK_LEVEL_K2 >= 0
+    if constexpr (IsVarlen) {
+        _flash_kda_build_tile_prefix<<<1, 32, 0, stream>>>(
+            cu_seqlens_ptr, N, CHUNK, ws_tile_prefix);
+    }
+#endif
+
     // ===== Launch Kernel 1 (prepare) =====
 #if BLOCK_LEVEL_K1 >= 0
     {
@@ -161,11 +168,6 @@ void launch_fwd(
 
         cudaFuncSetAttribute(kernel1, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size_k1);
 
-        if constexpr (IsVarlen) {
-            _flash_kda_build_tile_prefix<<<1, 32, 0, stream>>>(
-                cu_seqlens_ptr, N, CHUNK, ws_tile_prefix);
-        }
-
         dim3 grid_k1(total_tiles, H);
         dim3 block_k1(kK1Threads);
 
@@ -175,7 +177,7 @@ void launch_fwd(
             tma_store_ws_kd, tma_store_ws_qd, tma_store_ws_kr,
             tma_store_ws_gt, tma_store_ws_inv, tma_store_ws_mqk,
             scale, T_total, H, N, cu_seqlens_ptr, total_tiles,
-            A_log_ptr, gate_scale, ws_tile_prefix
+            A_log_ptr, gate_scale, IsVarlen ? ws_tile_prefix : nullptr
         );
     }
 #endif
@@ -210,7 +212,8 @@ void launch_fwd(
             tma_load_initial_state,
             tma_store_final_state,
             tma_store_out,
-            out_ptr, T_total, H, N, cu_seqlens_ptr, total_tiles
+            out_ptr, T_total, H, N, cu_seqlens_ptr, total_tiles,
+            IsVarlen ? ws_tile_prefix : nullptr
         );
     }
 #endif
