@@ -39,6 +39,24 @@ def test_non_contiguous_cu_seqlens_rejected():
         )
 
 
+@pytest.mark.parametrize("values, match", [
+    ([0, 16, 1000], "must end at T_total"),
+    ([0, 16, 24], "must end at T_total"),
+    ([8, 16, 32], "must start at 0"),
+    ([0, 48, 32], "must be non-decreasing"),
+])
+def test_invalid_cu_seqlens_values_rejected(values, match):
+    q, k, v, g, beta, out, A_log, dt_bias = _make_tensors(1, 32, 4)
+    cu = torch.tensor(values, dtype=torch.long, device="cuda")
+
+    with pytest.raises(RuntimeError, match=match):
+        flash_kda.fwd(
+            q, k, v, g, beta, 1.0, out,
+            A_log=A_log, dt_bias=dt_bias, lower_bound=-5.0,
+            cu_seqlens=cu,
+        )
+
+
 def test_undersized_workspace_rejected_fixed_and_varlen():
     # Fixed-length exact boundary - 1
     B, T, H = 2, 32, 4

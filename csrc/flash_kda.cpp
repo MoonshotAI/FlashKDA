@@ -133,6 +133,16 @@ void fwd(
         TORCH_CHECK(cu_seqlens_t.dim() == 1, "cu_seqlens must be 1D");
         N_val = cu_seqlens_t.numel() - 1;
         TORCH_CHECK(N_val > 0, "cu_seqlens must have at least 2 elements");
+        // The kernels index the inputs and the workspace from these values, so
+        // check them on the host. This waits for pending work on the stream.
+        auto cu_host = cu_seqlens_t.cpu();
+        auto const* cu = cu_host.data_ptr<int64_t>();
+        TORCH_CHECK(cu[0] == 0, "cu_seqlens must start at 0, got ", cu[0]);
+        for (int64_t i = 0; i < N_val; ++i) {
+            TORCH_CHECK(cu[i] <= cu[i + 1], "cu_seqlens must be non-decreasing");
+        }
+        TORCH_CHECK(cu[N_val] == T_total,
+                    "cu_seqlens must end at T_total: got ", cu[N_val], ", expected ", T_total);
         cu_seqlens_dev = cu_seqlens_t.data_ptr<int64_t>();
     } else {
         N_val = B;
