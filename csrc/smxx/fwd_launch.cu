@@ -3,7 +3,7 @@
 #include "fwd_kernel2.cuh"
 
 // ==================== launch_fwd ====================
-template <int D, bool HasStateIn, bool HasStateOut, bool StateFP32, bool IsVarlen>
+template <int D, bool HasStateIn, bool HasStateOut, bool StateFP32, bool IsVarlen, int VSplit>
 void launch_fwd(
     cutlass::bfloat16_t const* q_ptr,
     cutlass::bfloat16_t const* k_ptr,
@@ -27,7 +27,7 @@ void launch_fwd(
 ) {
     using BF16 = cutlass::bfloat16_t;
     constexpr int kInputStages = 3;
-    constexpr int kOutputStages = 2;
+    constexpr int kOutputStages = 1;
     constexpr int CHUNK = 16;
 
     using K1L = K1Layouts<D, CHUNK>;
@@ -55,7 +55,6 @@ void launch_fwd(
     Tensor m_q   = make_tensor(make_gmem_ptr(q_ptr), gmem_layout);
     Tensor m_k   = make_tensor(make_gmem_ptr(k_ptr), gmem_layout);
     Tensor m_v   = make_tensor(make_gmem_ptr(v_ptr), gmem_layout);
-    Tensor m_out = make_tensor(make_gmem_ptr(out_ptr), gmem_layout);
     Tensor m_beta = make_tensor(make_gmem_ptr<BF16>(beta_ptr), beta_gmem_layout);
 
     // --- Workspace gmem layouts (separated arrays)
@@ -95,12 +94,6 @@ void launch_fwd(
     Tensor m_dt_bias = make_tensor(make_gmem_ptr(dt_bias_ptr), dt_bias_gmem_layout);
     auto tma_load_dt_bias = make_tma_copy(SM90_TMA_LOAD{}, m_dt_bias, TMAGTotalSmemLayout{});
 
-    auto tma_store_ws_kd  = make_tma_copy(SM90_TMA_STORE{}, m_ws_kd, TMAVOLayout{});
-    auto tma_store_ws_qd  = make_tma_copy(SM90_TMA_STORE{}, m_ws_qd, TMAVOLayout{});
-    auto tma_store_ws_kr  = make_tma_copy(SM90_TMA_STORE{}, m_ws_kr, TMAVOLayout{});
-    auto tma_store_ws_gt  = make_tma_copy(SM90_TMA_STORE{}, m_ws_gt, TMAGTotalSmemLayout{});
-    auto tma_store_ws_inv = make_tma_copy(SM90_TMA_STORE{}, m_ws_inv, TMALMLayout{});
-    auto tma_store_ws_mqk = make_tma_copy(SM90_TMA_STORE{}, m_ws_mqk, TMALMLayout{});
 
     // --- TMA descriptors for Kernel 2 (loads: v,beta,workspace; load/store: state,out)
     auto tma_load_v     = make_tma_copy(SM90_TMA_LOAD{}, m_v, TMAVOLayout{});
@@ -112,8 +105,6 @@ void launch_fwd(
     auto tma_load_ws_gt  = make_tma_copy(SM90_TMA_LOAD{}, m_ws_gt, TMAGTotalSmemLayout{});
     auto tma_load_ws_inv = make_tma_copy(SM90_TMA_LOAD{}, m_ws_inv, TMALMLayout{});
     auto tma_load_ws_mqk = make_tma_copy(SM90_TMA_LOAD{}, m_ws_mqk, TMALMLayout{});
-
-    auto tma_store_out = make_tma_copy(SM90_TMA_STORE{}, m_out, TMAVOLayout{});
 
     // --- State TMA descriptors (conditional on HasStateIn/HasStateOut and StateFP32)
     auto make_state_tma = [&]() {
@@ -154,8 +145,6 @@ void launch_fwd(
             decltype(tma_load_q), decltype(tma_load_k),
             decltype(tma_load_beta),
             decltype(tma_load_g), decltype(tma_load_dt_bias),
-            decltype(tma_store_ws_kd), decltype(tma_store_ws_qd), decltype(tma_store_ws_kr),
-            decltype(tma_store_ws_gt), decltype(tma_store_ws_inv), decltype(tma_store_ws_mqk),
             CHUNK, D, kK1Threads, IsVarlen
         >;
 
@@ -172,10 +161,8 @@ void launch_fwd(
         kernel1<<<grid_k1, block_k1, smem_size_k1, stream>>>(
             tma_load_q, tma_load_k, tma_load_beta,
             tma_load_g, tma_load_dt_bias,
-            tma_store_ws_kd, tma_store_ws_qd, tma_store_ws_kr,
-            tma_store_ws_gt, tma_store_ws_inv, tma_store_ws_mqk,
             scale, T_total, H, N, cu_seqlens_ptr, total_tiles,
-            A_log_ptr, gate_scale, ws_tile_prefix
+            A_log_ptr, gate_scale, ws_tile_prefix, workspace_ptr
         );
     }
 #endif
@@ -183,7 +170,8 @@ void launch_fwd(
     // ===== Launch Kernel 2 (recurrence) =====
 #if BLOCK_LEVEL_K2 >= 0
     {
-        constexpr int kK2Threads = 32 * 2 + 128;
+        constexpr int kComputeWarps = (D / 16) / VSplit;
+        constexpr int kK2Threads = 32 * (kComputeWarps + 1);
         using SharedStorageK2T = SharedStorageK2<K2L, kInputStages, kOutputStages>;
         int smem_size_k2 = sizeof(SharedStorageK2T);
 
@@ -193,14 +181,13 @@ void launch_fwd(
             decltype(tma_load_ws_gt), decltype(tma_load_ws_inv), decltype(tma_load_ws_mqk),
             decltype(tma_load_initial_state),
             decltype(tma_store_final_state),
-            decltype(tma_store_out),
             CHUNK, D, kInputStages, kOutputStages, kK2Threads,
             HasStateIn, HasStateOut, StateFP32, IsVarlen
         >;
 
         cudaFuncSetAttribute(kernel2, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size_k2);
 
-        dim3 grid_k2(N, H);
+        dim3 grid_k2(N * VSplit, H);
         dim3 block_k2(kK2Threads);
 
         kernel2<<<grid_k2, block_k2, smem_size_k2, stream>>>(
@@ -209,30 +196,30 @@ void launch_fwd(
             tma_load_ws_gt, tma_load_ws_inv, tma_load_ws_mqk,
             tma_load_initial_state,
             tma_store_final_state,
-            tma_store_out,
-            out_ptr, T_total, H, N, cu_seqlens_ptr, total_tiles
+            out_ptr, final_state_ptr, T_total, H, N, cu_seqlens_ptr, total_tiles
         );
     }
 #endif
 }
 
 // Explicit instantiations
-#define INSTANTIATE_LAUNCH_FWD(D, HI, HO, FP32, VL) \
-    template void launch_fwd<D, HI, HO, FP32, VL>( \
+#define INSTANTIATE_LAUNCH_FWD(D, HI, HO, FP32, VL, VS) \
+    template void launch_fwd<D, HI, HO, FP32, VL, VS>( \
         cutlass::bfloat16_t const*, cutlass::bfloat16_t const*, \
         cutlass::bfloat16_t const*, cutlass::bfloat16_t const*, \
         cutlass::bfloat16_t const*, void const*, float, void*, \
         cutlass::bfloat16_t*, void*, int, int, int, int, \
         int64_t const*, float const*, float const*, float, cudaStream_t);
 
-#define INSTANTIATE_STATE_VARIANTS(VL) \
-    INSTANTIATE_LAUNCH_FWD(128, true,  true,  false, VL) \
-    INSTANTIATE_LAUNCH_FWD(128, true,  true,  true,  VL) \
-    INSTANTIATE_LAUNCH_FWD(128, false, false, false, VL) \
-    INSTANTIATE_LAUNCH_FWD(128, false, true,  false, VL) \
-    INSTANTIATE_LAUNCH_FWD(128, true,  false, false, VL) \
-    INSTANTIATE_LAUNCH_FWD(128, false, true,  true,  VL) \
-    INSTANTIATE_LAUNCH_FWD(128, true,  false, true,  VL)
+#define INSTANTIATE_STATE_VARIANTS(VL, VS) \
+    INSTANTIATE_LAUNCH_FWD(128, true,  true,  false, VL, VS) \
+    INSTANTIATE_LAUNCH_FWD(128, true,  true,  true,  VL, VS) \
+    INSTANTIATE_LAUNCH_FWD(128, false, false, false, VL, VS) \
+    INSTANTIATE_LAUNCH_FWD(128, false, true,  false, VL, VS) \
+    INSTANTIATE_LAUNCH_FWD(128, true,  false, false, VL, VS) \
+    INSTANTIATE_LAUNCH_FWD(128, false, true,  true,  VL, VS) \
+    INSTANTIATE_LAUNCH_FWD(128, true,  false, true,  VL, VS)
 
-INSTANTIATE_STATE_VARIANTS(true)   // varlen
-INSTANTIATE_STATE_VARIANTS(false)  // non-varlen
+INSTANTIATE_STATE_VARIANTS(true, 1)   // varlen
+INSTANTIATE_STATE_VARIANTS(false, 1)  // non-varlen
+INSTANTIATE_STATE_VARIANTS(false, 2)  // non-varlen, 2-way value split

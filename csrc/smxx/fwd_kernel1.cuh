@@ -73,6 +73,9 @@ struct SharedStorageK1 {
     alignas(128) cute::ArrayEngine<float, cute::size<0>(QKLayout{})> q_norm;
     alignas(128) cute::ArrayEngine<float, cute::size<0>(QKLayout{})> k_norm;
     alignas(128) cute::ArrayEngine<BF16, cute::cosize_v<BetaSmemLayout>> beta;
+    // g_total transposed to [c=16][m=8] so each K2 lane reads 8 contiguous
+    // floats with 16 B vector loads.
+    alignas(128) cute::ArrayEngine<float, cute::cosize_v<GTotalLayout>> g_total_out;
 
     union {
         alignas(128) cute::ArrayEngine<BF16, cute::cosize_v<QKLayout>> g_bf16;      // TMA load target
@@ -112,8 +115,6 @@ template <
     class TmaLoadBeta,
     class TmaLoadG,
     class TmaLoadDtBias,
-    class TmaStoreWsKD, class TmaStoreWsQD, class TmaStoreWsKR,
-    class TmaStoreWsGT, class TmaStoreWsINV, class TmaStoreWsMqk,
     int CHUNK,
     int D,
     int NumThreads,
@@ -125,12 +126,6 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
     CUTE_GRID_CONSTANT TmaLoadBeta const tma_load_beta,
     CUTE_GRID_CONSTANT TmaLoadG const tma_load_g,
     CUTE_GRID_CONSTANT TmaLoadDtBias const tma_load_dt_bias,
-    CUTE_GRID_CONSTANT TmaStoreWsKD const tma_store_ws_kd,
-    CUTE_GRID_CONSTANT TmaStoreWsQD const tma_store_ws_qd,
-    CUTE_GRID_CONSTANT TmaStoreWsKR const tma_store_ws_kr,
-    CUTE_GRID_CONSTANT TmaStoreWsGT const tma_store_ws_gt,
-    CUTE_GRID_CONSTANT TmaStoreWsINV const tma_store_ws_inv,
-    CUTE_GRID_CONSTANT TmaStoreWsMqk const tma_store_ws_mqk,
     float scale,
     int T_total,
     int H,
@@ -139,10 +134,20 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
     int total_tiles,
     float const* A_log_ptr,
     float gate_scale,
-    int const* tile_prefix
+    int const* tile_prefix,
+    void* workspace_ptr
 ) {
     // --- constants
     using BF16 = cutlass::bfloat16_t;
+    using WS = WorkspaceSizes<CHUNK, D>;
+    int64_t const n_ht = int64_t(H) * total_tiles;
+    char* ws_base = reinterpret_cast<char*>(workspace_ptr);
+    BF16*  ws_kd  = reinterpret_cast<BF16*>(ws_base);
+    BF16*  ws_qd  = reinterpret_cast<BF16*>(ws_base + n_ht * WS::kKDecayed);
+    BF16*  ws_kr  = reinterpret_cast<BF16*>(ws_base + n_ht * (WS::kKDecayed + WS::kQDecayed));
+    float* ws_gt  = reinterpret_cast<float*>(ws_base + n_ht * (WS::kKDecayed + WS::kQDecayed + WS::kKRestored));
+    BF16*  ws_inv = reinterpret_cast<BF16*>(ws_base + n_ht * (WS::kKDecayed + WS::kQDecayed + WS::kKRestored + WS::kGTotal));
+    BF16*  ws_mqk = reinterpret_cast<BF16*>(ws_base + n_ht * (WS::kKDecayed + WS::kQDecayed + WS::kKRestored + WS::kGTotal + WS::kINV));
     using Layouts = K1Layouts<D, CHUNK>;
     using MMALayout = typename Layouts::MMALayout;
     using QKLayout = typename Layouts::QKLayout;
@@ -187,13 +192,21 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
         bos = cu_seqlens[seq_idx];
         eos = cu_seqlens[seq_idx + 1];
     } else {
-        int T_seq = T_total / N;
-        int tiles_per_seq = (T_seq + CHUNK - 1) / CHUNK;
-        seq_idx = global_tile_idx / tiles_per_seq;
-        tiles_before = seq_idx * tiles_per_seq;
-        local_t = global_tile_idx - tiles_before;
-        bos = seq_idx * T_seq;
-        eos = bos + T_seq;
+        if (N == 1) {
+            seq_idx = 0;
+            tiles_before = 0;
+            local_t = global_tile_idx;
+            bos = 0;
+            eos = T_total;
+        } else {
+            int T_seq = T_total / N;
+            int tiles_per_seq = (T_seq + CHUNK - 1) / CHUNK;
+            seq_idx = global_tile_idx / tiles_per_seq;
+            tiles_before = seq_idx * tiles_per_seq;
+            local_t = global_tile_idx - tiles_before;
+            bos = seq_idx * T_seq;
+            eos = bos + T_seq;
+        }
     }
     seq_len = int(eos - bos);
     t_tiles_this_seq = (seq_len + CHUNK - 1) / CHUNK;
@@ -204,48 +217,39 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
     if (threadIdx.x == 0) {
         using BarrierType = cutlass::arch::ClusterTransactionBarrier::ValueType;
         shared_storage.tma_load_barrier.init(1);
-        cutlass::arch::fence_barrier_init();  // generic init -> visible to async proxy (TMA complete-tx)
+        cutlass::arch::fence_barrier_init();
         shared_storage.tma_load_barrier.arrive_and_expect_tx(kTmaTransactionBytes);
 
         Tensor g_q = tma_load_q.get_tma_tensor(make_shape(H, T_total, D));
         Tensor g_k = tma_load_k.get_tma_tensor(make_shape(H, T_total, D));
         Tensor g_beta = tma_load_beta.get_tma_tensor(make_shape(H * T_total));
-
         auto cta_tma_load_q = tma_load_q.get_slice(Int<0>{});
         auto cta_tma_load_k = tma_load_k.get_slice(Int<0>{});
         auto cta_tma_load_beta = tma_load_beta.get_slice(Int<0>{});
-
         auto qk_off = g_q.layout()(head_idx, int(bos) + local_t * CHUNK, 0);
         auto tile_shape_3d = make_shape(Int<1>{}, Int<CHUNK>{}, Int<D>{});
         auto tile_stride_3d = stride(g_q.layout());
         Tensor g_q_tile = make_tensor(g_q.data() + qk_off, make_layout(tile_shape_3d, tile_stride_3d));
         Tensor g_k_tile = make_tensor(g_k.data() + qk_off, make_layout(tile_shape_3d, tile_stride_3d));
-
         int beta_linear = head_idx * T_total + (int(bos) + local_t * CHUNK);
         int beta_aligned = beta_linear & ~7;
         auto beta_off = g_beta.layout()(beta_aligned);
         Tensor g_beta_tile = make_tensor(g_beta.data() + beta_off, BetaSmemLayout{});
-
         Tensor s_q_tile = make_tensor(make_smem_ptr(shared_storage.q.begin()), TMAQKLayout{});
         Tensor s_k_tile = make_tensor(make_smem_ptr(shared_storage.k.begin()), TMAQKLayout{});
         Tensor s_beta_tile = make_tensor(make_smem_ptr(shared_storage.beta.begin()), TMABetaSmemLayout{});
-
         cute::copy(tma_load_q.with(reinterpret_cast<BarrierType&>(shared_storage.tma_load_barrier)),
             cta_tma_load_q.partition_S(g_q_tile), cta_tma_load_q.partition_D(s_q_tile));
         cute::copy(tma_load_k.with(reinterpret_cast<BarrierType&>(shared_storage.tma_load_barrier)),
             cta_tma_load_k.partition_S(g_k_tile), cta_tma_load_k.partition_D(s_k_tile));
         cute::copy(tma_load_beta.with(reinterpret_cast<BarrierType&>(shared_storage.tma_load_barrier)),
             cta_tma_load_beta.partition_S(g_beta_tile), cta_tma_load_beta.partition_D(s_beta_tile));
-
-        // TMA load g_bf16 (same gmem layout as q/k)
         Tensor g_g = tma_load_g.get_tma_tensor(make_shape(H, T_total, D));
         auto cta_tma_load_g = tma_load_g.get_slice(Int<0>{});
         Tensor g_g_tile = make_tensor(g_g.data() + qk_off, make_layout(tile_shape_3d, tile_stride_3d));
         Tensor s_g_bf16_tile = make_tensor(make_smem_ptr(shared_storage.g_bf16.begin()), TMAQKLayout{});
         cute::copy(tma_load_g.with(reinterpret_cast<BarrierType&>(shared_storage.tma_load_barrier)),
             cta_tma_load_g.partition_S(g_g_tile), cta_tma_load_g.partition_D(s_g_bf16_tile));
-
-        // TMA load dt_bias [H, D] → [D] slice for current head
         Tensor g_dt = tma_load_dt_bias.get_tma_tensor(make_shape(H, D));
         auto cta_tma_load_dt = tma_load_dt_bias.get_slice(Int<0>{});
         auto dt_off = g_dt.layout()(head_idx, 0);
@@ -261,77 +265,122 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
     // --- Wait for TMA (q, k, beta, g_bf16, dt_bias)
     __syncthreads();
     shared_storage.tma_load_barrier.wait(0);
-    cutlass::arch::fence_view_async_shared();
     __syncthreads();
 
     // Keep normalization scales in FP32 and round only the gated MMA operands.
     int compute_tid = threadIdx.x;
+    int actual_len = min(CHUNK, seq_len - local_t * CHUNK);
     {
-        constexpr int ELEMS_PER_THREAD = 8;
-        constexpr int THREADS_PER_ROW = D / ELEMS_PER_THREAD;  // 16
-        int my_row = threadIdx.x / THREADS_PER_ROW;
-        int my_col = (threadIdx.x % THREADS_PER_ROW) * ELEMS_PER_THREAD;
+        // 128 threads handle q rows, 128 handle k rows; each thread sums two
+        // 8-element groups (group i and i+8) so the xor-8 reduction step is a
+        // local add and only 3 shuffles remain (same association as the ref).
+        constexpr int THREADS_PER_TENSOR = 128;
+        constexpr int LANES_PER_ROW = 8;
+        int is_k = (threadIdx.x >= THREADS_PER_TENSOR);
+        int tid_local = is_k ? (threadIdx.x - THREADS_PER_TENSOR) : threadIdx.x;
+        int my_row = tid_local / LANES_PER_ROW;
+        int my_lane = tid_local % LANES_PER_ROW;
 
-        BF16* q_smem = shared_storage.q.begin();
-        BF16* k_smem = shared_storage.k.begin();
+        BF16* smem_tensor = is_k ? shared_storage.k.begin() : shared_storage.q.begin();
+        int col_a = my_lane * 8;
+        int col_b = (my_lane + 8) * 8;
+        BF16* row_ptr = smem_tensor + my_row * D;
 
-        float q_sq = 0.0f, k_sq = 0.0f;
-
-        #pragma unroll
-        for (int i = 0; i < ELEMS_PER_THREAD; ++i) {
-            float qv = bf16_to_f32(q_smem[my_row * D + my_col + i]);
-            float kv = bf16_to_f32(k_smem[my_row * D + my_col + i]);
-            q_sq += qv * qv;
-            k_sq += kv * kv;
+        uint4 a4, b4;
+        if (is_k && my_row >= actual_len) {
+            a4 = make_uint4(0u, 0u, 0u, 0u);
+            b4 = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(row_ptr + col_a) = a4;
+            *reinterpret_cast<uint4*>(row_ptr + col_b) = b4;
+        } else {
+            a4 = *reinterpret_cast<uint4 const*>(row_ptr + col_a);
+            b4 = *reinterpret_cast<uint4 const*>(row_ptr + col_b);
         }
-
+        const uint32_t aw[4] = {a4.x, a4.y, a4.z, a4.w};
+        const uint32_t bw[4] = {b4.x, b4.y, b4.z, b4.w};
+        float pa = 0.0f, pb = 0.0f;
         #pragma unroll
-        for (int delta = 8; delta >= 1; delta >>= 1) {
-            q_sq += __shfl_xor_sync(0xFFFFFFFF, q_sq, delta);
-            k_sq += __shfl_xor_sync(0xFFFFFFFF, k_sq, delta);
+        for (int w = 0; w < 4; ++w) {
+            float a0 = bf16_bits_to_f32(uint16_t(aw[w] & 0xffff));
+            float a1 = bf16_bits_to_f32(uint16_t(aw[w] >> 16));
+            float b0 = bf16_bits_to_f32(uint16_t(bw[w] & 0xffff));
+            float b1 = bf16_bits_to_f32(uint16_t(bw[w] >> 16));
+            pa = fmaf(a0, a0, pa);
+            pa = fmaf(a1, a1, pa);
+            pb = fmaf(b0, b0, pb);
+            pb = fmaf(b1, b1, pb);
         }
-
-        float q_inv = rsqrtf(q_sq + 1e-6f);
-        float k_inv = rsqrtf(k_sq + 1e-6f);
-
-        if (my_col == 0) {
-            shared_storage.q_norm.begin()[my_row] = q_inv;
-            shared_storage.k_norm.begin()[my_row] = k_inv;
+        float sq = pa + pb;
+        #pragma unroll
+        for (int delta = 4; delta >= 1; delta >>= 1) {
+            sq += __shfl_xor_sync(0xFFFFFFFF, sq, delta);
+        }
+        float inv = rsqrtf(sq + 1e-6f);
+        if (my_lane == 0) {
+            if (is_k) shared_storage.k_norm.begin()[my_row] = inv;
+            else      shared_storage.q_norm.begin()[my_row] = inv;
         }
     }
     __syncthreads();
 
-    // --- Fused gate activation + cumsum + k tail zero-fill ---
-    // Threads 0-127: gate(g_bf16 + dt_bias) → cumulative sum, eliminates raw-g smem round-trip
-    // Threads 128-255: zero k for tail rows
+    // --- Fused gate activation + cumsum (all 256 threads) ---
+    // Each warp covers 16 columns; lanes 0-15 handle rows 0-7, lanes 16-31
+    // rows 8-15. The cumulative-sum association stays exactly left to right
+    // (half 1 continues from half 0's sum broadcast by shuffle).
     {
-        int actual_len = min(CHUNK, seq_len - local_t * CHUNK);
-        if (compute_tid < 128) {
-            int col = compute_tid;
-            BF16 const* g_bf16_smem = shared_storage.g_bf16.begin();
-            float dt = shared_storage.dt_bias.begin()[col];
-            float* g_smem = shared_storage.g.begin();
-            float sum = 0.0f;
+        BF16 const* g_bf16_smem = shared_storage.g_bf16.begin();
+        int warp = compute_tid >> 5;
+        int lane = compute_tid & 31;
+        int half = lane >> 4;
+        int col = warp * 16 + (lane & 15);
+        float dt = shared_storage.dt_bias.begin()[col];
+        float* g_smem = shared_storage.g.begin();
+
+        float gv[8];
+        if (actual_len == CHUNK) {
             #pragma unroll
-            for (int row = 0; row < CHUNK; ++row) {
+            for (int r = 0; r < 8; ++r) {
+                int row = half * 8 + r;
+                float g_val = bf16_bits_to_f32(g_bf16_smem[row * D + col].storage) + dt;
+                g_val = a_log_exp * g_val;
+                g_val = gate_scale * sigmoid_approx_f32(g_val);
+                gv[r] = g_val;
+            }
+        } else {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                int row = half * 8 + r;
                 float g_val;
                 if (row < actual_len) {
-                    g_val = bf16_to_f32(g_bf16_smem[row * D + col]) + dt;
+                    g_val = bf16_bits_to_f32(g_bf16_smem[row * D + col].storage) + dt;
                     g_val = a_log_exp * g_val;
                     g_val = gate_scale * sigmoid_approx_f32(g_val);
                 } else {
                     g_val = 0.0f;
                 }
-                sum += g_val;
-                g_smem[row * D + col] = sum;
+                gv[r] = g_val;
             }
-            shared_storage.g_total.begin()[col] = sum;
-        } else {
-            int col = compute_tid - 128;
-            BF16* k_smem = shared_storage.k.begin();
-            for (int row = actual_len; row < CHUNK; ++row) {
-                k_smem[row * D + col] = BF16(0);
+        }
+        float running = 0.0f;
+        if (half == 0) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                running += gv[r];
+                g_smem[r * D + col] = running;
             }
+        }
+        float half0_sum = __shfl_sync(0xFFFFFFFFu, running, lane & 15);
+        if (half == 1) {
+            running = half0_sum;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                running += gv[r];
+                g_smem[(8 + r) * D + col] = running;
+            }
+            float gtot = ex2_approx_ftz_f32(running);
+            shared_storage.g_total.begin()[col] = gtot;
+            int j = (col & 15) * 8 + (col >> 4);
+            shared_storage.g_total_out.begin()[j] = gtot;
         }
     }
     __syncthreads();
@@ -347,13 +396,6 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
     Tensor q_decayed = make_tensor(make_smem_ptr(shared_storage.q_decayed.begin()), MMALayout{});
     Tensor k_inv = make_tensor(make_smem_ptr(shared_storage.k_inv.begin()), MMALayout{});
     Tensor g_total = make_tensor(make_smem_ptr(shared_storage.g_total.begin()), GTotalLayout{});
-
-    // exp_g_total: compute exp(g_total) in smem before decay_apply
-    if (compute_tid < 128) {
-        float x = g_total(compute_tid);
-        g_total(compute_tid) = ex2_approx_ftz_f32(x);
-    }
-    __syncthreads();
 
 // decay_apply
     if (compute_tid < 256) {
@@ -472,6 +514,24 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
 
     }
     __syncthreads();
+    // Direct coalesced 16 B global stores for the four decayed outputs.
+    {
+        int ws_idx = head_idx * total_tiles + global_tile_idx;
+        int c = threadIdx.x;
+        int row = c >> 4;
+        int col8 = (c & 15) * 8;
+        int64_t off = int64_t(ws_idx) * (CHUNK * D) + row * D + col8;
+        uint4 vkd = *reinterpret_cast<uint4 const*>(&k_decayed(row, col8));
+        uint4 vqd = *reinterpret_cast<uint4 const*>(&q_decayed(row, col8));
+        uint4 vkr = *reinterpret_cast<uint4 const*>(&k_restored(row, col8));
+        *reinterpret_cast<uint4*>(ws_kd + off) = vkd;
+        *reinterpret_cast<uint4*>(ws_qd + off) = vqd;
+        *reinterpret_cast<uint4*>(ws_kr + off) = vkr;
+        if (c < 32) {
+            uint4 vgt = *reinterpret_cast<uint4 const*>(shared_storage.g_total_out.begin() + c * 4);
+            *reinterpret_cast<uint4*>(ws_gt + int64_t(ws_idx) * D + c * 4) = vgt;
+        }
+    }
 
     Tensor L_fp32 = make_tensor(make_smem_ptr(shared_storage.L.begin()), LF32Layout{});
     Tensor Mqk = make_tensor(make_smem_ptr(shared_storage.Mqk.begin()), LMLayout{});
@@ -507,78 +567,23 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
 
 // inv (8x8 fp32 forward substitution + 16x16 bf16-HMMA merge, fused in registers)
     inv_fwd_subst_fused_1warp(L_fp32, M_bf16, INV, compute_tid);
-    // Fence + sync combined: completion + TMA visibility
-    cutlass::arch::fence_view_async_shared();
     __syncthreads();
-    if (threadIdx.x == 0) {
+    // Direct coalesced 16 B stores for INV and Mqk.
+    {
         int ws_idx = head_idx * total_tiles + global_tile_idx;
-        // Store k_decayed [CHUNK, D] bf16
-        {
-            auto g_ws = tma_store_ws_kd.get_tma_tensor(make_shape(H * total_tiles, CHUNK, D));
-            auto ws_off = g_ws.layout()(ws_idx, 0, 0);
-            Tensor g_ws_tile = make_tensor(g_ws.data() + ws_off,
-                make_layout(make_shape(Int<1>{}, Int<CHUNK>{}, Int<D>{}), stride(g_ws.layout())));
-            Tensor s_kd = make_tensor(make_smem_ptr(shared_storage.k_decayed.begin()), TMAVOLayout{});
-            auto cta_tma = tma_store_ws_kd.get_slice(Int<0>{});
-            cute::copy(tma_store_ws_kd, cta_tma.partition_S(s_kd), cta_tma.partition_D(g_ws_tile));
-            tma_store_arrive();
-        }
-        // Store q_decayed
-        {
-            auto g_ws = tma_store_ws_qd.get_tma_tensor(make_shape(H * total_tiles, CHUNK, D));
-            auto ws_off = g_ws.layout()(ws_idx, 0, 0);
-            Tensor g_ws_tile = make_tensor(g_ws.data() + ws_off,
-                make_layout(make_shape(Int<1>{}, Int<CHUNK>{}, Int<D>{}), stride(g_ws.layout())));
-            Tensor s_qd = make_tensor(make_smem_ptr(shared_storage.q_decayed.begin()), TMAVOLayout{});
-            auto cta_tma = tma_store_ws_qd.get_slice(Int<0>{});
-            cute::copy(tma_store_ws_qd, cta_tma.partition_S(s_qd), cta_tma.partition_D(g_ws_tile));
-            tma_store_arrive();
-        }
-        // Store k_restored
-        {
-            auto g_ws = tma_store_ws_kr.get_tma_tensor(make_shape(H * total_tiles, CHUNK, D));
-            auto ws_off = g_ws.layout()(ws_idx, 0, 0);
-            Tensor g_ws_tile = make_tensor(g_ws.data() + ws_off,
-                make_layout(make_shape(Int<1>{}, Int<CHUNK>{}, Int<D>{}), stride(g_ws.layout())));
-            Tensor s_kr = make_tensor(make_smem_ptr(shared_storage.k_restored.begin()), TMAVOLayout{});
-            auto cta_tma = tma_store_ws_kr.get_slice(Int<0>{});
-            cute::copy(tma_store_ws_kr, cta_tma.partition_S(s_kr), cta_tma.partition_D(g_ws_tile));
-            tma_store_arrive();
-        }
-        // Store g_total [D] float
-        {
-            auto g_ws = tma_store_ws_gt.get_tma_tensor(make_shape(H * total_tiles, D));
-            auto ws_off = g_ws.layout()(ws_idx, 0);
-            Tensor g_ws_tile = make_tensor(g_ws.data() + ws_off,
-                make_layout(make_shape(Int<1>{}, Int<D>{}), stride(g_ws.layout())));
-            Tensor s_gt = make_tensor(make_smem_ptr(shared_storage.g_total.begin()), TMAGTotalSmemLayout{});
-            auto cta_tma = tma_store_ws_gt.get_slice(Int<0>{});
-            cute::copy(tma_store_ws_gt, cta_tma.partition_S(s_gt), cta_tma.partition_D(g_ws_tile));
-            tma_store_arrive();
-        }
-        // Store INV [CHUNK, CHUNK] bf16
-        {
-            auto g_ws = tma_store_ws_inv.get_tma_tensor(make_shape(H * total_tiles, CHUNK, CHUNK));
-            auto ws_off = g_ws.layout()(ws_idx, 0, 0);
-            Tensor g_ws_tile = make_tensor(g_ws.data() + ws_off,
-                make_layout(make_shape(Int<1>{}, Int<CHUNK>{}, Int<CHUNK>{}), stride(g_ws.layout())));
-            Tensor s_inv = make_tensor(make_smem_ptr(shared_storage.INV.begin()), TMALMLayout{});
-            auto cta_tma = tma_store_ws_inv.get_slice(Int<0>{});
-            cute::copy(tma_store_ws_inv, cta_tma.partition_S(s_inv), cta_tma.partition_D(g_ws_tile));
-            tma_store_arrive();
-        }
-        // Store Mqk [CHUNK, CHUNK] bf16
-        {
-            auto g_ws = tma_store_ws_mqk.get_tma_tensor(make_shape(H * total_tiles, CHUNK, CHUNK));
-            auto ws_off = g_ws.layout()(ws_idx, 0, 0);
-            Tensor g_ws_tile = make_tensor(g_ws.data() + ws_off,
-                make_layout(make_shape(Int<1>{}, Int<CHUNK>{}, Int<CHUNK>{}), stride(g_ws.layout())));
-            Tensor s_mqk = make_tensor(make_smem_ptr(shared_storage.Mqk.begin()), TMALMLayout{});
-            auto cta_tma = tma_store_ws_mqk.get_slice(Int<0>{});
-            cute::copy(tma_store_ws_mqk, cta_tma.partition_S(s_mqk), cta_tma.partition_D(g_ws_tile));
-            tma_store_arrive();
+        int c = threadIdx.x;
+        if (c < 64) {
+            int cc = c & 31;
+            int row = cc >> 1;
+            int col8 = (cc & 1) * 8;
+            int64_t off = int64_t(ws_idx) * (CHUNK * CHUNK) + row * CHUNK + col8;
+            if (c < 32) {
+                uint4 v = *reinterpret_cast<uint4 const*>(&INV(row, col8));
+                *reinterpret_cast<uint4*>(ws_inv + off) = v;
+            } else {
+                uint4 v = *reinterpret_cast<uint4 const*>(&Mqk(row, col8));
+                *reinterpret_cast<uint4*>(ws_mqk + off) = v;
+            }
         }
     }
-    tma_store_wait<0>();
-    __syncthreads();
 }

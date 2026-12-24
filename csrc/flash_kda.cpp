@@ -1,5 +1,6 @@
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
+#include <ATen/cuda/CUDAContext.h>
 #include "fwd.h"
 
 int64_t get_workspace_size(
@@ -180,36 +181,40 @@ void fwd(
         total_tiles = int(N_val * ((T_seq + CHUNK - 1) / CHUNK));   // exact for batched
     }
 
-    // Dispatch based on state configuration and varlen
-    #define LAUNCH(HI, HO, FP32, VL) \
-        launch_fwd<128, HI, HO, FP32, VL>( \
+    // Dispatch based on state configuration, varlen, and available SMs.
+    const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const bool use_split = !is_varlen && (N_val * H * 2 <= sm_count);
+    #define LAUNCH(HI, HO, FP32, VL, VS) \
+        launch_fwd<128, HI, HO, FP32, VL, VS>( \
             q_ptr, k_ptr, v_ptr, g_ptr, beta_t_ptr, \
             initial_state_raw, scale_f, final_state_raw, out_ptr, \
             workspace_ptr, total_tiles, \
             int(T_total), int(H), int(N_val), cu_seqlens_dev, \
             A_log_ptr, dt_bias_ptr, gate_scale, stream)
 
-    #define DISPATCH_STATE(VL) \
+    #define DISPATCH_STATE(VL, VS) \
         if (!has_state_in && !has_state_out) { \
-            LAUNCH(false, false, false, VL); \
+            LAUNCH(false, false, false, VL, VS); \
         } else if (has_state_in && has_state_out && state_fp32) { \
-            LAUNCH(true, true, true, VL); \
+            LAUNCH(true, true, true, VL, VS); \
         } else if (has_state_in && has_state_out && !state_fp32) { \
-            LAUNCH(true, true, false, VL); \
+            LAUNCH(true, true, false, VL, VS); \
         } else if (!has_state_in && has_state_out && state_fp32) { \
-            LAUNCH(false, true, true, VL); \
+            LAUNCH(false, true, true, VL, VS); \
         } else if (!has_state_in && has_state_out && !state_fp32) { \
-            LAUNCH(false, true, false, VL); \
+            LAUNCH(false, true, false, VL, VS); \
         } else if (has_state_in && !has_state_out && state_fp32) { \
-            LAUNCH(true, false, true, VL); \
+            LAUNCH(true, false, true, VL, VS); \
         } else { \
-            LAUNCH(true, false, false, VL); \
+            LAUNCH(true, false, false, VL, VS); \
         }
 
     if (is_varlen) {
-        DISPATCH_STATE(true);
+        DISPATCH_STATE(true, 1);
+    } else if (use_split) {
+        DISPATCH_STATE(false, 2);
     } else {
-        DISPATCH_STATE(false);
+        DISPATCH_STATE(false, 1);
     }
 
     #undef DISPATCH_STATE

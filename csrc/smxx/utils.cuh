@@ -58,6 +58,12 @@ __device__ __forceinline__ float bf16_to_f32(cutlass::bfloat16_t x) {
     return result;
 }
 
+__device__ __forceinline__ float bf16_bits_to_f32(uint16_t bits) {
+    float result;
+    asm("cvt.f32.bf16 %0, %1;\n" : "=f"(result) : "h"(bits));
+    return result;
+}
+
 using namespace cute;
 
 // Workspace per-tile byte sizes (all naturally 128-byte aligned)
